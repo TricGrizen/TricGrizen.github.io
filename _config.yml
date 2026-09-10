@@ -27,6 +27,13 @@ url: "" # the base hostname & protocol for your site, e.g. http://example.com
 twitter_username: ~
 github_username:  
 
+# 导航栏只显示下面这几个页面（白名单）。
+# 否则 minima 主题会把 /trading/ 等子目录下所有带标题的页面全塞进首页导航。
+header_pages:
+  - English.md
+  - Life.md
+  - Math.md
+
 # Build settings
 theme: minima
 plugins:
