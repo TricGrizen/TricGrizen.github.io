@@ -42,8 +42,11 @@ const endpoint = onPages
 const ageLimit = 30_000;
 const retryGrace = 22_000;
 const pending = new Map();
+const transport = () => ({status:'pending', lastRead:-Infinity, asOf:0});
+const feeds = {direct:transport(), sites:transport()};
+const priority = {backup:0, sites:1, direct:2};
 let state = {now:Date.now(), overview:null, live:null};
-let mainStatus = 'pending', lastGoodRead = -Infinity, lastBackupAttempt = -Infinity;
+let directUrl = null, lastDiscovery = -Infinity, lastBackupAttempt = -Infinity;
 let timeAnchor = null, lastDuration = 0;
 
 // Normalize the seven rows before passing their numbers to the local renderer.
@@ -76,12 +79,19 @@ function serverNow() {
 function readClock(response, source) {
   const date = Date.parse(response.headers.get('Date'));
   if (!Number.isFinite(date)) return;
-  if (source === 'backup' && timeAnchor?.source === 'realtime') return;
+  if (source === 'backup' && timeAnchor && timeAnchor.source !== 'backup') return;
   const age = Number(response.headers.get('Age')) || 0;
   const epoch = date + Math.max(0,age)*1000;
   // Browser time may be wrong. A cached Pages response can also carry an older Date.
-  if (source === 'backup' && timeAnchor && epoch < serverNow()) return;
+  if (timeAnchor && (source === 'backup' || timeAnchor.source !== 'backup') && epoch + 1500 < serverNow()) return;
   timeAnchor = {epoch, mono:performance.now(), source};
+}
+function isFresh(t) {
+  const now = serverNow();
+  return now !== null && t > 0 && Math.abs(now - t) <= ageLimit;
+}
+function receiving(feed) {
+  return feed.status === 'ok' && performance.now()-feed.lastRead <= retryGrace && isFresh(feed.asOf);
 }
 function clock(ms) {
   const sec = Math.max(0, Math.floor(ms/1000));
@@ -91,27 +101,30 @@ function clock(ms) {
 }
 function tick() {
   if (document.hidden) return;
+  const sources = directUrl ? [feeds.direct,feeds.sites] : [feeds.sites];
   if (!state.asOf) {
-    if (mainStatus === 'legacy') notice('等待指挥屏同步七科进度');
-    else if (mainStatus === 'empty') notice('等待指挥屏首次同步');
-    else if (mainStatus === 'failed') notice(pending.has('backup') ? '正在读取备用快照' : '正在重试连接');
+    if (sources.some(s => s.status === 'legacy')) notice('等待指挥屏同步七科进度');
+    else if (sources.some(s => s.status === 'empty')) notice('等待指挥屏首次同步');
+    else if (sources.every(s => s.status === 'failed')) notice(pending.has('backup') ? '正在读取备用快照' : '正在重试连接');
     else notice('正在同步');
     return;
   }
   const now = serverNow();
-  const fresh = now !== null && Math.abs(now - state.asOf) <= ageLimit;
+  const fresh = isFresh(state.asOf);
   const sameDay = now !== null && metrics.studyStart(now) === metrics.studyStart(state.asOf);
   const today = document.querySelector('.todayTotal > span');
   const label = sameDay ? '今日新增' : '当日新增';
   if (today.textContent !== label) today.textContent = label;
   const backup = state.source === 'backup';
-  const retrying = mainStatus === 'failed' && performance.now() - lastGoodRead > retryGrace;
-  let status = '同步于 ';
+  const streaming = sources.some(receiving);
+  const heardRecently = sources.some(f => performance.now()-f.lastRead <= retryGrace);
+  const confirmed = fresh && (streaming || (heardRecently && sources.some(s => isFresh(s.asOf))));
+  let status = '实时同步 · ';
   if (backup) status = '备用快照 · ';
-  else if (retrying) status = '实时连接重试 · 最后更新 ';
-  else if (mainStatus === 'empty' || mainStatus === 'legacy' ||
-      (mainStatus === 'ok' && now !== null && !fresh)) status = '本机尚未更新 · ';
-  notice(status + beijing.format(state.asOf) + ' 北京时间', status === '同步于 ');
+  else if (!heardRecently) status = '实时连接重试 · 最后更新 ';
+  else if (now === null) status = '等待校时 · 最后更新 ';
+  else if (!confirmed) status = '本机尚未更新 · ';
+  notice(status + beijing.format(state.asOf) + ' 北京时间', !backup && confirmed);
   const live = state.live;
   if (!live) {
     put('sectionStatus','在学');
@@ -119,8 +132,8 @@ function tick() {
     put('sectionTime','—');
     return;
   }
-  const current = !backup && !retrying && fresh && sameDay && Math.abs(now-live.at) <= ageLimit;
-  const ticking = live.running && current && mainStatus === 'ok';
+  const current = !backup && confirmed && sameDay && isFresh(live.at);
+  const ticking = live.running && current && streaming;
   put('sectionStatus', live.subject === '休息' ? '休息' : live.running && current ? '在学' : '最近学习');
   const name = live.subject + ' · ' + live.title;
   put('sectionName',name);
@@ -131,12 +144,18 @@ function tick() {
 }
 function accept(data, source) {
   if (!Number.isSafeInteger(data?.asOf) || data.asOf <= 0 || data.asOf >= 4102444800000) return 'empty';
+  const trustedNow = serverNow();
+  if (trustedNow !== null && data.asOf > trustedNow + ageLimit) return 'empty';
+  const live = data.live;
+  if (live !== null && (!live || typeof live.title !== 'string' || typeof live.subject !== 'string' ||
+      !Number.isSafeInteger(live.at) || live.at <= 0 || live.at > data.asOf ||
+      !Number.isSafeInteger(live.elapsedMs) || live.elapsedMs < 0 || typeof live.running !== 'boolean')) return 'empty';
   const overview = completeOverview(data.overview);
   if (overview === undefined) return 'legacy';
   if (overview === null && state.overview) return 'empty';
   if (state.asOf > data.asOf) return 'ok';
   if (state.asOf === data.asOf) {
-    if (source === 'realtime') state.source = source;
+    if (priority[source] > priority[state.source]) state.source = source;
     return 'ok';
   }
   const prior = state?.live;
@@ -146,31 +165,55 @@ function accept(data, source) {
   renderOverview();
   return 'ok';
 }
+function hashedPath(path, bucketMs) {
+  return path + '?v=' + Math.floor(Date.now()/bucketMs);
+}
+function setDirect(url) {
+  if (url === directUrl) return;
+  pending.get('direct')?.abort();
+  pending.delete('direct');
+  directUrl = url;
+  feeds.direct = transport();
+  if (url) void read('direct',url);
+}
+function allowedDirect(obj) {
+  if (!obj || Object.keys(obj).length !== 1 || !Object.hasOwn(obj,'url') || typeof obj.url !== 'string') return null;
+  // Validate the original string: URL normalization would discard an explicit :443.
+  const pattern = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com\/api\/progress$/;
+  return pattern.test(obj.url) && obj.url === obj.url.trim() ? obj.url : null;
+}
 async function read(source, url) {
   if (document.hidden || pending.has(source)) return;
   const active = new AbortController();
   pending.set(source,active);
   if (source === 'backup') lastBackupAttempt = performance.now();
+  if (source === 'discovery') lastDiscovery = performance.now();
   const timeout = setTimeout(() => active.abort(), 8500);
   try {
     const response = await fetch(url, {cache:'no-store', credentials:'omit',
-      redirect:'manual', referrerPolicy:'no-referrer', signal:active.signal});
+      redirect:'error', referrerPolicy:'no-referrer', signal:active.signal});
     if (pending.get(source) !== active) return;
     if (response.status !== 204 && response.status !== 404 && !response.ok) throw Error('read failed');
-    readClock(response,source);
+    if (source !== 'discovery') readClock(response,source);
     let result = 'empty';
+    let asOf = 0;
     if (response.status !== 204 && response.status !== 404) {
       const data = await response.json();
       if (pending.get(source) !== active) return;
+      if (source === 'discovery') { setDirect(allowedDirect(data)); return; }
       result = accept(data,source);
+      if (result === 'ok') asOf = data.asOf;
+    } else if (source === 'discovery') {
+      setDirect(null);
     }
-    if (source === 'realtime') {
-      mainStatus = result;
-      if (result === 'ok') lastGoodRead = performance.now();
+    if (feeds[source]) {
+      feeds[source].status = result;
+      feeds[source].lastRead = performance.now();
+      feeds[source].asOf = asOf;
     }
   } catch {
     if (pending.get(source) !== active) return;
-    if (source === 'realtime') mainStatus = 'failed';
+    if (feeds[source]) feeds[source].status = 'failed';
   } finally {
     clearTimeout(timeout);
     if (pending.get(source) === active) {
@@ -181,23 +224,33 @@ async function read(source, url) {
 }
 function poll() {
   if (document.hidden) return;
-  void read('realtime',endpoint);
-  const healthy = state.source === 'realtime' && mainStatus === 'ok' &&
-    timeAnchor && Math.abs(serverNow() - state.asOf) <= ageLimit;
+  const elapsed = performance.now();
+  if (onPages && elapsed-lastDiscovery >= 60_000) {
+    void read('discovery',hashedPath('./live-origin.json',30_000));
+  }
+  if (directUrl) void read('direct',directUrl);
+  if (!directUrl || !receiving(feeds.direct)) void read('sites',endpoint);
+  const healthy = receiving(feeds.direct) || receiving(feeds.sites);
   const backupDelay = healthy ? 600_000 : 60_000;
-  if (onPages && performance.now()-lastBackupAttempt >= backupDelay) void read('backup','./progress.json');
+  if (onPages && elapsed-lastBackupAttempt >= backupDelay) {
+    void read('backup',hashedPath('./progress.json',30_000));
+  }
 }
 function hide() {
   if (pending.has('backup')) lastBackupAttempt = -Infinity;
+  if (pending.has('discovery')) lastDiscovery = -Infinity;
   for (const controller of pending.values()) controller.abort();
   pending.clear();
 }
 document.addEventListener('visibilitychange', () => document.hidden ? hide() : poll());
 window.addEventListener('online', poll);
-window.addEventListener('offline', () => { mainStatus = 'failed'; tick(); });
+window.addEventListener('offline', () => {
+  feeds.direct.status = feeds.sites.status = 'failed';
+  tick();
+});
 window.addEventListener('pagehide',hide);
 window.addEventListener('pageshow', event => { if (event.persisted) poll(); });
-setInterval(poll,10_000);
+setInterval(poll,5000);
 setInterval(tick,1000);
 renderOverview();
 poll();
