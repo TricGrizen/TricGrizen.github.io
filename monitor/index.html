@@ -1,60 +1,29 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <meta name="referrer" content="no-referrer">
-  <meta name="robots" content="noindex,nofollow,noarchive">
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="./view.css">
-  <script src="./view.js" defer></script>
-  <title>初试指挥部 · 学习进度</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>初试指挥部 · 学习进度</title>
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./view.css?v=6633ad2fa6df">
+<script defer src="./view.js?v=fc1fc773e3c1"></script>
 </head>
 <body>
-  <main>
-    <header>
-      <h1>初试指挥部</h1>
-      <p id="status" role="status">正在连接</p>
-    </header>
-    <div id="dashboard" hidden>
-      <section class="summary" aria-label="真题进度">
-        <div class="summary-head">
-          <div>
-            <h2>真题总进度</h2>
-            <p class="headline"><b id="done">—</b><span id="total"></span></p>
-          </div>
-          <div class="today">
-            <h2 id="today-label">今日新增</h2>
-            <p class="headline"><b id="added">—</b></p>
-          </div>
-        </div>
-        <canvas id="track" aria-hidden="true"></canvas>
-      </section>
-      <section class="session" aria-label="学习位置">
-        <div>
-          <h2 id="live-label">当前小节</h2>
-          <p id="section">等待学习位置</p>
-        </div>
-        <div id="time-block" hidden>
-          <h2 id="duration-label">本节今日用时</h2>
-          <p id="duration" class="digits">—</p>
-        </div>
-      </section>
-      <section id="breakdown" aria-label="分科真题进度" hidden>
-        <div id="groups"></div>
-        <div class="legend"><span>每格 1 题</span><span class="past">此前已做</span><span class="new" id="legend-today">今日新增</span></div>
-      </section>
-      <footer id="updated"></footer>
-    </div>
-    <p id="notice" hidden></p>
-    <noscript>开启 JavaScript 即可观看实时进度。</noscript>
-  </main>
-  <template id="group-template">
-    <article>
-      <div class="group-head"><h3></h3><p class="group-count digits"></p><p class="gain digits"></p></div>
-      <canvas class="grid" aria-hidden="true"></canvas>
-    </article>
-  </template>
+<div id="overview">
+ <div class="summary">
+  <div class="totals"><div><span>真题总进度</span><div class="big"><b id="overallDone">—</b><small id="overallTotal"></small><em id="overallPercent"></em></div></div>
+   <div class="todayTotal"><span>今日新增</span><div class="big" id="overallAdded">—</div></div></div>
+  <div class="totalTrack" aria-hidden="true"><i id="priorBar"></i><i id="todayBar"></i></div>
+  <div class="liveStudy">
+   <span id="sectionStatus">在学</span><strong id="sectionName" dir="auto">等待学习位置</strong>
+   <time id="sectionTime" title="本节今日累计用时（北京时间 08:00 起）">—</time>
+  </div>
+ </div>
+ <div id="boards"></div>
+ <span id="overviewWarning" role="status">正在同步</span>
+</div>
 </body>
 </html>
