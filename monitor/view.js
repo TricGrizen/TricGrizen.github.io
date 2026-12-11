@@ -47,6 +47,7 @@ const feeds = {direct:transport(), sites:transport()};
 const priority = {backup:0, sites:1, direct:2};
 let state = {now:Date.now(), overview:null, live:null};
 let directUrl = null, lastDiscovery = -Infinity, lastBackupAttempt = -Infinity;
+let discoverySettled = false, directTimer, nextDirectAt = 0;
 let timeAnchor = null, lastDuration = 0;
 
 // Normalize the seven rows before passing their numbers to the local renderer.
@@ -93,6 +94,9 @@ function isFresh(t) {
 function receiving(feed) {
   return feed.status === 'ok' && performance.now()-feed.lastRead <= retryGrace && isFresh(feed.asOf);
 }
+function liveAvailable() {
+  return receiving(feeds.direct) || receiving(feeds.sites);
+}
 function clock(ms) {
   const sec = Math.max(0, Math.floor(ms/1000));
   const pad = value => String(value).padStart(2,'0');
@@ -118,10 +122,10 @@ function tick() {
   const backup = state.source === 'backup';
   const streaming = sources.some(receiving);
   const heardRecently = sources.some(f => performance.now()-f.lastRead <= retryGrace);
-  const confirmed = fresh && (streaming || (heardRecently && sources.some(s => isFresh(s.asOf))));
+  const confirmed = fresh && streaming;
   let status = '实时同步 · ';
   if (backup) status = '备用快照 · ';
-  else if (!heardRecently) status = '实时连接重试 · 最后更新 ';
+  else if (!heardRecently || sources.every(s => s.status === 'failed')) status = '实时连接重试 · 最后更新 ';
   else if (now === null) status = '等待校时 · 最后更新 ';
   else if (!confirmed) status = '本机尚未更新 · ';
   notice(status + beijing.format(state.asOf) + ' 北京时间', !backup && confirmed);
@@ -153,6 +157,7 @@ function accept(data, source) {
   const overview = completeOverview(data.overview);
   if (overview === undefined) return 'legacy';
   if (overview === null && state.overview) return 'empty';
+  if (source === 'backup' && (liveAvailable() || (state.source && state.source !== 'backup' && isFresh(state.asOf)))) return 'ok';
   if (state.asOf > data.asOf) return 'ok';
   if (state.asOf === data.asOf) {
     if (priority[source] > priority[state.source]) state.source = source;
@@ -170,11 +175,13 @@ function hashedPath(path, bucketMs) {
 }
 function setDirect(url) {
   if (url === directUrl) return;
+  clearTimeout(directTimer);
   pending.get('direct')?.abort();
   pending.delete('direct');
   directUrl = url;
+  nextDirectAt = 0;
   feeds.direct = transport();
-  if (url) void read('direct',url);
+  readDirect();
 }
 function allowedDirect(obj) {
   if (!obj || Object.keys(obj).length !== 1 || !Object.hasOwn(obj,'url') || typeof obj.url !== 'string') return null;
@@ -182,13 +189,29 @@ function allowedDirect(obj) {
   const pattern = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com\/api\/progress$/;
   return pattern.test(obj.url) && obj.url === obj.url.trim() ? obj.url : null;
 }
-async function read(source, url) {
+// Wait for the bridge's next genuine study sample. Older bridges ignore
+// "after" and return the same sample immediately. Pace those responses.
+function readDirect() {
+  if (!directUrl || document.hidden || pending.has('direct') || performance.now() < nextDirectAt) return;
+  const after = feeds.direct.asOf;
+  void read('direct', directUrl + (after ? '?after=' + after : ''), after);
+}
+function maybeBackup() {
+  if (!onPages || document.hidden || !discoverySettled || liveAvailable()) return;
+  if (feeds.sites.status === 'pending' || (directUrl && feeds.direct.status === 'pending')) return;
+  if (state.source && state.source !== 'backup' && isFresh(state.asOf)) return;
+  if (performance.now() - lastBackupAttempt >= 60_000)
+    void read('backup',hashedPath('./progress.json',30_000));
+}
+async function read(source, url, after = 0) {
   if (document.hidden || pending.has(source)) return;
   const active = new AbortController();
   pending.set(source,active);
+  const started = performance.now();
+  let directDelay = 5000;
   if (source === 'backup') lastBackupAttempt = performance.now();
   if (source === 'discovery') lastDiscovery = performance.now();
-  const timeout = setTimeout(() => active.abort(), 8500);
+  const timeout = setTimeout(() => active.abort(), source === 'direct' ? 40_000 : 25_000);
   try {
     const response = await fetch(url, {cache:'no-store', credentials:'omit',
       redirect:'error', referrerPolicy:'no-referrer', signal:active.signal});
@@ -203,14 +226,21 @@ async function read(source, url) {
       if (source === 'discovery') { setDirect(allowedDirect(data)); return; }
       result = accept(data,source);
       if (result === 'ok') asOf = data.asOf;
+    } else if (source === 'direct' && response.status === 204 && after) {
+      // No change within the bridge's wait window. Keep the original sample
+      // time so a connected but suspended computer can never look current.
+      asOf = after;
+      result = 'ok';
     } else if (source === 'discovery') {
       setDirect(null);
     }
     if (feeds[source]) {
       feeds[source].status = result;
       feeds[source].lastRead = performance.now();
-      feeds[source].asOf = asOf;
+      if (asOf) feeds[source].asOf = Math.max(feeds[source].asOf,asOf);
     }
+    if (source === 'direct' && result === 'ok' && (asOf > after || (response.status === 204 && performance.now()-started >= 3000)))
+      directDelay = 0;
   } catch {
     if (pending.get(source) !== active) return;
     if (feeds[source]) feeds[source].status = 'failed';
@@ -218,27 +248,33 @@ async function read(source, url) {
     clearTimeout(timeout);
     if (pending.get(source) === active) {
       pending.delete(source);
+      if (source === 'discovery') discoverySettled = true;
+      if (source === 'direct') {
+        nextDirectAt = performance.now() + directDelay;
+        clearTimeout(directTimer);
+        directTimer = setTimeout(readDirect,directDelay);
+      }
       tick();
+      if (source !== 'backup') maybeBackup();
     }
   }
 }
 function poll() {
   if (document.hidden) return;
   const elapsed = performance.now();
-  if (onPages && elapsed-lastDiscovery >= 60_000) {
-    void read('discovery',hashedPath('./live-origin.json',30_000));
+  const discoveryInterval = receiving(feeds.direct) ? 60_000 : 10_000;
+  if (onPages && elapsed-lastDiscovery >= discoveryInterval) {
+    void read('discovery',hashedPath('./live-origin.json',discoveryInterval));
   }
-  if (directUrl) void read('direct',directUrl);
+  readDirect();
   if (!directUrl || !receiving(feeds.direct)) void read('sites',endpoint);
-  const healthy = receiving(feeds.direct) || receiving(feeds.sites);
-  const backupDelay = healthy ? 600_000 : 60_000;
-  if (onPages && elapsed-lastBackupAttempt >= backupDelay) {
-    void read('backup',hashedPath('./progress.json',30_000));
-  }
+  maybeBackup();
 }
 function hide() {
+  clearTimeout(directTimer);
+  lastDiscovery = -Infinity;
+  nextDirectAt = 0;
   if (pending.has('backup')) lastBackupAttempt = -Infinity;
-  if (pending.has('discovery')) lastDiscovery = -Infinity;
   for (const controller of pending.values()) controller.abort();
   pending.clear();
 }
