@@ -36,10 +36,15 @@ const beijing = new Intl.DateTimeFormat('zh-CN', {
   minute:'2-digit', second:'2-digit', hourCycle:'h23'
 });
 const publicOrigins = ['https://tricgrizen.com', 'https://www.tricgrizen.com'];
-const endpoint = publicOrigins.includes(location.origin)
+const onPages = publicOrigins.includes(location.origin);
+const endpoint = onPages
   ? 'https://study-watch-k7n4q.headypike9.chatgpt.site/api/progress' : './api/progress';
 const ageLimit = 30_000;
-let state, request, stopped, disconnected, lastDuration, serverOffset = 0;
+const retryGrace = 22_000;
+const pending = new Map();
+let state = {now:Date.now(), overview:null, live:null};
+let mainStatus = 'pending', lastGoodRead = -Infinity, lastBackupAttempt = -Infinity;
+let timeAnchor = null, lastDuration = 0;
 
 // Normalize the seven rows before passing their numbers to the local renderer.
 // Legacy two-group snapshots have no rows and cannot represent these cells.
@@ -65,14 +70,18 @@ function notice(text, online = false) {
   put('overviewWarning', text);
   $('overviewWarning').classList.toggle('current', online);
 }
-function reset(text) {
-  state = {now:Date.now(), overview:null, live:null};
-  lastDuration = 0;
-  renderOverview();
-  put('sectionStatus','在学');
-  put('sectionName','等待学习位置');
-  put('sectionTime','—');
-  notice(text);
+function serverNow() {
+  return timeAnchor && timeAnchor.epoch + performance.now() - timeAnchor.mono;
+}
+function readClock(response, source) {
+  const date = Date.parse(response.headers.get('Date'));
+  if (!Number.isFinite(date)) return;
+  if (source === 'backup' && timeAnchor?.source === 'realtime') return;
+  const age = Number(response.headers.get('Age')) || 0;
+  const epoch = date + Math.max(0,age)*1000;
+  // Browser time may be wrong. A cached Pages response can also carry an older Date.
+  if (source === 'backup' && timeAnchor && epoch < serverNow()) return;
+  timeAnchor = {epoch, mono:performance.now(), source};
 }
 function clock(ms) {
   const sec = Math.max(0, Math.floor(ms/1000));
@@ -81,14 +90,28 @@ function clock(ms) {
   return (hours ? hours + ':' : '') + pad(Math.floor(sec/60)%60) + ':' + pad(sec%60);
 }
 function tick() {
-  if (!state?.asOf || document.hidden) return;
-  const now = Date.now() + serverOffset;
-  const fresh = !disconnected && now - state.asOf <= ageLimit;
-  const sameDay = metrics.studyStart(now) === metrics.studyStart(state.asOf);
+  if (document.hidden) return;
+  if (!state.asOf) {
+    if (mainStatus === 'legacy') notice('等待指挥屏同步七科进度');
+    else if (mainStatus === 'empty') notice('等待指挥屏首次同步');
+    else if (mainStatus === 'failed') notice(pending.has('backup') ? '正在读取备用快照' : '正在重试连接');
+    else notice('正在同步');
+    return;
+  }
+  const now = serverNow();
+  const fresh = now !== null && Math.abs(now - state.asOf) <= ageLimit;
+  const sameDay = now !== null && metrics.studyStart(now) === metrics.studyStart(state.asOf);
   const today = document.querySelector('.todayTotal > span');
   const label = sameDay ? '今日新增' : '当日新增';
   if (today.textContent !== label) today.textContent = label;
-  notice((fresh ? '同步于 ' : '同步中断 · 最后更新 ') + beijing.format(state.asOf) + ' 北京时间', fresh);
+  const backup = state.source === 'backup';
+  const retrying = mainStatus === 'failed' && performance.now() - lastGoodRead > retryGrace;
+  let status = '同步于 ';
+  if (backup) status = '备用快照 · ';
+  else if (retrying) status = '实时连接重试 · 最后更新 ';
+  else if (mainStatus === 'empty' || mainStatus === 'legacy' ||
+      (mainStatus === 'ok' && now !== null && !fresh)) status = '本机尚未更新 · ';
+  notice(status + beijing.format(state.asOf) + ' 北京时间', status === '同步于 ');
   const live = state.live;
   if (!live) {
     put('sectionStatus','在学');
@@ -96,8 +119,9 @@ function tick() {
     put('sectionTime','—');
     return;
   }
-  const ticking = live.running && fresh && sameDay && now - live.at <= ageLimit;
-  put('sectionStatus', live.subject === '休息' ? '休息' : ticking ? '在学' : '最近学习');
+  const current = !backup && !retrying && fresh && sameDay && Math.abs(now-live.at) <= ageLimit;
+  const ticking = live.running && current && mainStatus === 'ok';
+  put('sectionStatus', live.subject === '休息' ? '休息' : live.running && current ? '在学' : '最近学习');
   const name = live.subject + ' · ' + live.title;
   put('sectionName',name);
   $('sectionName').title = name;
@@ -105,69 +129,75 @@ function tick() {
   else lastDuration = Math.max(live.elapsedMs, lastDuration || 0);
   put('sectionTime',clock(lastDuration));
 }
-function accept(data) {
+function accept(data, source) {
+  if (!Number.isSafeInteger(data?.asOf) || data.asOf <= 0 || data.asOf >= 4102444800000) return 'empty';
   const overview = completeOverview(data.overview);
-  if (overview === undefined) {
-    if (!state?.asOf) notice('等待指挥屏同步七科进度');
-    return;
+  if (overview === undefined) return 'legacy';
+  if (overview === null && state.overview) return 'empty';
+  if (state.asOf > data.asOf) return 'ok';
+  if (state.asOf === data.asOf) {
+    if (source === 'realtime') state.source = source;
+    return 'ok';
   }
   const prior = state?.live;
-  if (data.live?.at !== prior?.at || data.live?.subject !== prior?.subject ||
+  if (source !== state.source || data.live?.at !== prior?.at || data.live?.subject !== prior?.subject ||
       data.live?.title !== prior?.title || data.live?.running !== prior?.running) lastDuration = 0;
-  disconnected = false;
-  state = {...data, now:data.asOf, overview};
+  state = {...data, now:data.asOf, source, overview};
   renderOverview();
-  tick();
+  return 'ok';
 }
-async function poll() {
-  if (stopped || document.hidden || request) return;
+async function read(source, url) {
+  if (document.hidden || pending.has(source)) return;
   const active = new AbortController();
-  request = active;
+  pending.set(source,active);
+  if (source === 'backup') lastBackupAttempt = performance.now();
   const timeout = setTimeout(() => active.abort(), 8500);
   try {
-    const response = await fetch(endpoint, {cache:'no-store', credentials:'omit',
+    const response = await fetch(url, {cache:'no-store', credentials:'omit',
       redirect:'manual', referrerPolicy:'no-referrer', signal:active.signal});
-    if (request !== active) return;
-    const serverTime = Date.parse(response.headers.get('Date'));
-    if (Number.isFinite(serverTime)) serverOffset = serverTime - Date.now();
-    if ([401,403].includes(response.status) || response.type === 'opaqueredirect') {
-      stopped = true;
-      reset('暂时无法观看，请确认链接有效后重新打开。');
-      return;
+    if (pending.get(source) !== active) return;
+    if (response.status !== 204 && response.status !== 404 && !response.ok) throw Error('read failed');
+    readClock(response,source);
+    let result = 'empty';
+    if (response.status !== 204 && response.status !== 404) {
+      const data = await response.json();
+      if (pending.get(source) !== active) return;
+      result = accept(data,source);
     }
-    if (response.status === 204 || response.status === 404) {
-      reset('等待指挥屏首次同步');
-      return;
+    if (source === 'realtime') {
+      mainStatus = result;
+      if (result === 'ok') lastGoodRead = performance.now();
     }
-    if (!response.ok) throw Error('read failed');
-    const data = await response.json();
-    if (request !== active) return;
-    if (!data?.asOf) { reset('等待指挥屏首次同步'); return; }
-    accept(data);
   } catch {
-    if (request !== active) return;
-    disconnected = true;
-    if (state?.asOf) tick();
-    else notice('暂时连不上指挥屏，正在重试');
+    if (pending.get(source) !== active) return;
+    if (source === 'realtime') mainStatus = 'failed';
   } finally {
     clearTimeout(timeout);
-    if (request === active) request = null;
+    if (pending.get(source) === active) {
+      pending.delete(source);
+      tick();
+    }
   }
 }
-function cancelRequest() {
-  request?.abort();
-  request = null;
+function poll() {
+  if (document.hidden) return;
+  void read('realtime',endpoint);
+  const healthy = state.source === 'realtime' && mainStatus === 'ok' &&
+    timeAnchor && Math.abs(serverNow() - state.asOf) <= ageLimit;
+  const backupDelay = healthy ? 600_000 : 60_000;
+  if (onPages && performance.now()-lastBackupAttempt >= backupDelay) void read('backup','./progress.json');
 }
-function openPage() {
-  cancelRequest();
-  stopped = false;
-  reset('正在同步');
-  poll();
+function hide() {
+  if (pending.has('backup')) lastBackupAttempt = -Infinity;
+  for (const controller of pending.values()) controller.abort();
+  pending.clear();
 }
-document.addEventListener('visibilitychange', () => document.hidden ? cancelRequest() : poll());
+document.addEventListener('visibilitychange', () => document.hidden ? hide() : poll());
 window.addEventListener('online', poll);
-window.addEventListener('offline', () => { disconnected = true; tick(); });
-window.addEventListener('pageshow', event => { if (event.persisted) openPage(); });
+window.addEventListener('offline', () => { mainStatus = 'failed'; tick(); });
+window.addEventListener('pagehide',hide);
+window.addEventListener('pageshow', event => { if (event.persisted) poll(); });
 setInterval(poll,10_000);
 setInterval(tick,1000);
-openPage();
+renderOverview();
+poll();
