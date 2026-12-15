@@ -10,6 +10,10 @@ strong,b{font-weight:650}
 .totals,.big,.lineHead,.bookLine{display:flex;align-items:baseline}
 .totals{justify-content:space-between;align-items:flex-end}
 .totals>div>span{color:#c1d0de;font-size:.95em;letter-spacing:.08em}
+.examSlot{text-align:center;white-space:nowrap;align-self:stretch;display:flex;flex-direction:column;justify-content:space-between}
+.examSlot small{margin-left:.85em;color:var(--dim);letter-spacing:0;font:500 .76em var(--num)}
+#overviewCountdown{font:600 2.55em/1.13 var(--num);font-variant-numeric:tabular-nums;color:#9dcaff;letter-spacing:.015em;margin:auto 0 .08em}
+.deadline strong{white-space:nowrap;font-variant-numeric:tabular-nums}
 .big{font:600 3.27em/1.13 var(--num);margin-top:.05em;gap:.15em}
 .big small,.tally small{font:400 .52em var(--num);color:var(--dim)}
 .big em{font:500 .43em var(--num);color:#c5d5e7;margin-left:.4em}
@@ -39,6 +43,15 @@ strong,b{font-weight:650}
  .big{font-size:2.55em}.bookLine{padding-bottom:.6vh}.bookRows{padding-top:1vh}.lineHead{margin-bottom:.42vh}.totalTrack{height:1.1vh}
  .swapView{top:.4vh}.cells i{border-radius:.1vh}
  .liveStudy{margin:1vh 0 -1.25vh}
+ .totals{display:grid;grid-template-columns:auto auto;row-gap:.65vh}
+ .examSlot{grid-row:2;grid-column:1/-1;flex-direction:row;align-items:center}
+ .examSlot small{font-size:.86em;margin-left:.65em}
+ #overviewCountdown{font-size:1.65em;margin:0}
+ .totals>div>span{letter-spacing:.025em}
+}
+@media(max-width:365px){
+ .examSlot small{display:none}
+ .totals .big{font-size:2.2em}
 }
 
 #overviewWarning{font-size:clamp(11px,.65em,17px)}

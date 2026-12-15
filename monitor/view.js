@@ -19,6 +19,35 @@ function studyCalendar() {
  return {beijingISO,studyStart,studyEnd,studyDate,studyBounds};
 }
 const fmtCount=n=>n.toLocaleString('zh-CN');
+// 教育部 2027 年研招规定第三十六条。四场按北京时间，独立于学习日和本节计时。
+const exams=[
+ ['首场','2026-12-19T08:30:00+08:00'],
+ ['英语一','2026-12-19T14:00:00+08:00'],
+ ['数学一','2026-12-20T08:30:00+08:00'],
+ ['408','2026-12-20T14:00:00+08:00']
+];
+function examAt(now){
+ const next=exams.find(([,iso])=>Date.parse(iso)>now);
+ if(!next)return {label:'初试',date:'',text:'各科均已开考'};
+ const [name,iso]=next;
+ const seconds=Math.ceil((Date.parse(iso)-now)/1000);
+ const days=Math.floor(seconds/86400);
+ const hms=[Math.floor(seconds/3600)%24,Math.floor(seconds/60)%60,seconds%60]
+   .map(x=>String(x).padStart(2,'0')).join(':');
+ return {label:'距'+name+'开考',date:iso.slice(5,16).replace('-','/').replace('T',' '),
+   text:(days?days+'天 ':'')+hms};
+}
+function paintExam(now){
+ const exam=examAt(now);
+ const date=exam.date?'北京 '+exam.date:'';
+ if($('overviewExamLabel').textContent!==exam.label||$('overviewExamDate').textContent!==date){
+   put('overviewExamLabel',exam.label);
+   put('overviewExamDate',date);
+   $('overviewCountdown').parentElement.title=exam.date?'北京时间 '+exam.date:exam.text;
+ }
+ if($('overviewCountdown').textContent!==exam.text)put('overviewCountdown',exam.text);
+ return exam;
+}
 let previousOverview;
 function renderOverview(){
  const start=metrics.studyStart(state.now),end=metrics.studyEnd(state.now);
@@ -124,6 +153,7 @@ function clock(ms) {
 }
 function tick() {
   if (document.hidden) return;
+  paintExam(serverNow() ?? Date.now());
   const sources = directUrl ? [feeds.direct,feeds.sites] : [feeds.sites];
   if (!state.asOf) {
     if (sources.some(s => s.status === 'legacy')) notice('等待指挥屏同步七科进度');
@@ -297,7 +327,10 @@ function hide() {
   for (const controller of pending.values()) controller.abort();
   pending.clear();
 }
-document.addEventListener('visibilitychange', () => document.hidden ? hide() : poll());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hide();
+  else { tick(); poll(); }
+});
 window.addEventListener('online', poll);
 window.addEventListener('offline', () => {
   feeds.direct.status = feeds.sites.status = 'failed';
@@ -308,4 +341,5 @@ window.addEventListener('pageshow', event => { if (event.persisted) poll(); });
 setInterval(poll,5000);
 setInterval(tick,1000);
 renderOverview();
+tick();
 poll();
